@@ -290,6 +290,11 @@ typedef struct
   sd_bus       *bus;
   atomic_bool   prompt_done;
   int           thread_ret;
+  /* the session the prompt serves (logind's object), its lock or its move to the background, and the device
+   * released by the verify thread */
+  char         *session_path;
+  bool          away;
+  bool          released;
 } verify_data;
 
 static void
@@ -301,6 +306,7 @@ verify_data_free (verify_data *data)
   free (data->result);
   free (data->driver);
   free (data->dev);
+  free (data->session_path);
   free (data);
 }
 
@@ -481,6 +487,51 @@ get_property_string (sd_bus       *bus,
 }
 
 
+/* concurrent: the session locked (LockedHint) or moved to the background while the prompt waits ends the finger, as
+ * macOS cancels Touch ID when the screen locks: the sensor is the lock screen's or the session's in front, and the
+ * prompt the password's */
+static int
+session_changed (sd_bus_message *m,
+                 void           *userdata,
+                 sd_bus_error   *ret_error)
+{
+  verify_data *data = userdata;
+  const char *iface = NULL;
+  const char *name = NULL;
+  int v = 0;
+
+  if (atomic_load (&data->prompt_done))
+    return 0;
+  if (sd_bus_message_read_basic (m, 's', &iface) < 0 || !str_equal (iface, "org.freedesktop.login1.Session"))
+    return 0;
+  if (sd_bus_message_enter_container (m, 'a', "{sv}") < 0)
+    return 0;
+  while (sd_bus_message_enter_container (m, 'e', "sv") > 0)
+    {
+      if (sd_bus_message_read_basic (m, 's', &name) < 0)
+        return 0;
+      if (str_equal (name, "Active") || str_equal (name, "LockedHint"))
+        {
+          if (sd_bus_message_read (m, "v", "b", &v) < 0)
+            return 0;
+          if (str_equal (name, "Active") ? !v : v)
+            {
+              if (debug)
+                pam_syslog (data->pamh, LOG_DEBUG, "The session's %s is now %d: the finger is cancelled", name, v);
+              data->away = true;
+              data->verify_ret = PAM_AUTHINFO_UNAVAIL;
+            }
+        }
+      else if (sd_bus_message_skip (m, "v") < 0)
+        {
+          return 0;
+        }
+      if (sd_bus_message_exit_container (m) < 0)
+        return 0;
+    }
+  return 0;
+}
+
 static int
 verify_started_cb (sd_bus_message *m,
                    void           *userdata,
@@ -534,6 +585,7 @@ do_verify (sd_bus      *bus,
   pf_autoptr (sd_bus_slot) verify_status_slot = NULL;
   pf_autoptr (sd_bus_slot) verify_finger_selected_slot = NULL;
   pf_autoptr (sd_bus_slot) finger_needed_slot = NULL;
+  pf_autoptr (sd_bus_slot) session_slot = NULL;
   pf_autofree char *scan_type = NULL;
 #ifdef __linux__
   sigset_t signals;
@@ -588,6 +640,15 @@ do_verify (sd_bus      *bus,
                          "org.freedesktop.DBus.Properties",
                          "PropertiesChanged",
                          finger_needed_changed,
+                         data);
+  if (data->concurrent && data->session_path)
+    sd_bus_match_signal (bus,
+                         &session_slot,
+                         "org.freedesktop.login1",
+                         data->session_path,
+                         "org.freedesktop.DBus.Properties",
+                         "PropertiesChanged",
+                         session_changed,
                          data);
 
   sd_bus_match_signal (bus,
@@ -736,7 +797,12 @@ do_verify (sd_bus      *bus,
         }
 
       if (data->verify_ret != FPRINTD_PAM_INCOMPLETE)
-        return data->verify_ret;
+        {
+          if (data->away)
+            (void) sd_bus_call_method (bus, "net.reactivated.Fprint", data->dev, "net.reactivated.Fprint.Device",
+                                       "VerifyStop", NULL, NULL, NULL, NULL);
+          return data->verify_ret;
+        }
 
       if (now () >= verification_end)
         {
@@ -1012,17 +1078,21 @@ verify_thread (void *d)
   conv_draw_by = now () + PROMPT_WAIT_USEC;
   data->thread_ret = do_verify (data->bus, data);
 
-  /* the finger done with while the prompt waits, with no message that said so (fprintd gone, the device lost, its
-   * error): one line says it and the prompt is the password's. Spent tries and a password needed said it already */
+  /* the finger done with while the prompt waits, with no message that said so (the session locked or in the
+   * background, fprintd gone, the device lost, its error): one line says it and the prompt is the password's. Spent
+   * tries and a password needed said it already. The device is released at once, for the lock screen. */
   if (data->thread_ret != PAM_SUCCESS && !atomic_load (&data->prompt_done))
     {
       bool shown = conv_drawn && conv_drawn_offer;
 
       concurrent_finger_over ();
       if (shown)
-        concurrent_say (_("An unexpected error happened during fingerprint verification"));
+        concurrent_say (data->away ? _("Fingerprint cancelled") :
+                        _("An unexpected error happened during fingerprint verification"));
       else if (!conv_drawn)
         concurrent_say (NULL);
+      release_device (data->pamh, data->bus, data->dev);
+      data->released = true;
     }
 
   /* a match ends the password prompt as Enter would: the application's own read returns, its terminal restored by
@@ -1047,7 +1117,7 @@ verify_thread (void *d)
  * lock screen tells logind through LockedHint.
  */
 static bool
-session_in_front (pam_handle_t *pamh, sd_bus *bus)
+session_in_front (pam_handle_t *pamh, sd_bus *bus, char **ret_path)
 {
   pf_autofree char *session = NULL;
   pf_autofree char *path = NULL;
@@ -1070,7 +1140,11 @@ session_in_front (pam_handle_t *pamh, sd_bus *bus)
     locked = 0;
   if (debug)
     pam_syslog (pamh, LOG_DEBUG, "Session %s: active %d, locked %d", session, active, locked);
-  return active != 0 && !locked;
+  if (active == 0 || locked)
+    return false;
+  *ret_path = path;
+  path = NULL;
+  return true;
 }
 #endif
 
@@ -1202,7 +1276,7 @@ do_auth (pam_handle_t *pamh, const char *username)
 
 #if defined(__linux__) && !defined(FPRINTD_PAM_USE_BASU)
   /* the password prompt alone, which the next module draws */
-  if (tty_fd >= 0 && !session_in_front (pamh, bus))
+  if (tty_fd >= 0 && !session_in_front (pamh, bus, &data->session_path))
     return PAM_IGNORE;
 #endif
 
@@ -1235,7 +1309,7 @@ do_auth (pam_handle_t *pamh, const char *username)
       keep_tries_left (pamh, data->max_tries);
 
       /* Simply disconnect from bus if we return PAM_SUCCESS */
-      if (ret != PAM_SUCCESS)
+      if (ret != PAM_SUCCESS && !data->released)
         release_device (pamh, bus, data->dev);
 
       return ret;
