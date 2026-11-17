@@ -855,8 +855,8 @@ do_verify (sd_bus      *bus,
             }
           else if (str_equal (data->result, "verify-password-needed"))
             {
+              /* no line: the password's prompt is the answer */
               concurrent_finger_over ();
-              send_err_msg (data->pamh, _("Your password is required to use your fingerprint"));
               return PAM_AUTHINFO_UNAVAIL;
             }
           else
@@ -1068,19 +1068,17 @@ verify_thread (void *d)
   conv_draw_by = now () + PROMPT_WAIT_USEC;
   data->thread_ret = do_verify (data->bus, data);
 
-  /* the finger done with while the prompt waits, with no message that said so (the session locked or in the
-   * background, fprintd gone, the device lost, its error): one line says it and the prompt is the password's. Spent
-   * tries and a password needed said it already. The device is released at once, for the lock screen. */
+  /* the finger done with while the prompt waits (the session locked or in the background, a password needed, an
+   * error): the prompt is drawn again as the password's, an error's line above it. The device is released at once,
+   * for the lock screen. */
   if (data->thread_ret != PAM_SUCCESS && !atomic_load (&data->prompt_done))
     {
       bool shown = conv_drawn && conv_drawn_offer;
+      bool error = !data->away && !str_equal (data->result, "verify-password-needed");
 
       concurrent_finger_over ();
-      if (shown)
-        concurrent_say (data->away ? _("Fingerprint cancelled") :
-                        _("An unexpected error happened during fingerprint verification"));
-      else if (!conv_drawn)
-        concurrent_say (NULL);
+      if (shown || !conv_drawn)
+        concurrent_say (shown && error ? _("An unexpected error happened during fingerprint verification") : NULL);
       release_device (data->pamh, data->bus, data->dev);
       data->released = true;
     }
