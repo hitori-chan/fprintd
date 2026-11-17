@@ -31,6 +31,7 @@
 #include <syslog.h>
 #include <time.h>
 #include <errno.h>
+#include <pwd.h>
 
 #include <libintl.h>
 
@@ -95,17 +96,19 @@ static unsigned timeout = DEFAULT_TIMEOUT;
 static bool concurrent = false;
 
 /* The concurrent mode's verify thread: the application's conversation belongs to the password prompt, which the
- * main thread holds with no text of its own. The prompt is one line on the session's terminal, drawn once its state
- * is known and redrawn in place: "Fingerprint or password: " while the sensor waits for a finger (fprintd's
- * finger-needed), else "Password: ", the last message (a no-match, a retry, why the finger is not offered) before
- * it. Until the first of those, or PROMPT_WAIT_USEC, the line stays empty (what is typed meanwhile is kept). Other
- * messages are only logged. */
+ * main thread holds with no text of its own. The prompt is this module's, drawn on the session's terminal once its
+ * state is known: "Fingerprint or password: " while the finger is offered (from fprintd's first finger-needed until
+ * the verify is over: its tries spent, a password needed, an error), else "Password: ". Until then, or
+ * PROMPT_WAIT_USEC, nothing is drawn (what is typed meanwhile is kept). A message (a no-match, a retry, why the
+ * finger is no longer offered) goes on a line of its own and the prompt is drawn again below it, as sudo does after
+ * a wrong password; nothing is redrawn in place. Other messages are only logged. */
 static __thread bool conv_quiet = false;
 static __thread int conv_tty = -1;
-static __thread bool conv_armed = false;
+static __thread bool conv_offer = false;
+static __thread bool conv_over = false;
 static __thread bool conv_drawn = false;
+static __thread bool conv_drawn_offer = false;
 static __thread uint64_t conv_draw_by = 0;
-static __thread char conv_note[160];
 
 #define USEC_PER_SEC ((uint64_t) 1000000ULL)
 #define NSEC_PER_USEC ((uint64_t) 1000ULL)
@@ -139,20 +142,24 @@ str_has_prefix (const char *s, const char *prefix)
   return strncmp (s, prefix, strlen (prefix)) == 0;
 }
 
+/* concurrent: the line in use ended, msg on a line of its own, and the prompt drawn below; one write */
 static void
-concurrent_redraw (void)
+concurrent_say (const char *msg)
 {
   if (conv_tty < 0)
     return;
+  dprintf (conv_tty, "%s%s%s%s", conv_drawn ? "\n" : "", msg ? msg : "", msg ? "\n" : "",
+           conv_offer ? _("Fingerprint or password: ") : _("Password: "));
   conv_drawn = true;
-  dprintf (conv_tty, "\r\033[K%s%s%s", conv_note, conv_note[0] ? ". " : "",
-           conv_armed ? _("Fingerprint or password: ") : _("Password: "));
+  conv_drawn_offer = conv_offer;
 }
 
+/* concurrent: the finger no longer offered, before the message that says why */
 static void
-concurrent_note (const char *msg)
+concurrent_finger_over (void)
 {
-  snprintf (conv_note, sizeof (conv_note), "%s", msg ? msg : "");
+  conv_offer = false;
+  conv_over = true;
 }
 
 static bool
@@ -168,12 +175,9 @@ send_msg (pam_handle_t *pamh, const char *msg, int style)
 
   if (conv_quiet)
     {
-      /* the application's read keeps what was typed (its echo is off): only the prompt line changes */
+      /* the application's read keeps what was typed (its echo is off) */
       if (style == PAM_ERROR_MSG)
-        {
-          concurrent_note (msg);
-          concurrent_redraw ();
-        }
+        concurrent_say (msg);
       else if (debug)
         {
           pam_syslog (pamh, LOG_DEBUG, "Not shown during the password prompt: %s", msg);
@@ -396,9 +400,9 @@ verify_finger_selected (sd_bus_message *m,
   return 0;
 }
 
-/* concurrent: fprintd's finger-needed, true while the sensor waits for a finger. The prompt offers the finger only
- * then: after a restart (the password comes first) or past its tries it never comes, and the prompt stays the
- * password's. */
+/* concurrent: fprintd's finger-needed, true while the sensor waits for a finger. Its first draws the prompt offering
+ * the finger: after a restart (the password comes first) it never comes, and the prompt is the password's. It drops
+ * between tries, which the prompt does not follow. */
 static int
 finger_needed_changed (sd_bus_message *m,
                        void           *userdata,
@@ -423,14 +427,11 @@ finger_needed_changed (sd_bus_message *m,
         {
           if (sd_bus_message_read (m, "v", "b", &needed) < 0)
             return 0;
-          if (needed && !conv_armed)
+          if (needed && !conv_over)
             {
-              conv_armed = true;
-              concurrent_redraw ();
-            }
-          else if (!needed)
-            {
-              conv_armed = false;
+              conv_offer = true;
+              if (!conv_drawn)
+                concurrent_say (NULL);
             }
         }
       else if (sd_bus_message_skip (m, "v") < 0)
@@ -726,7 +727,7 @@ do_verify (sd_bus      *bus,
                   return PAM_AUTHINFO_UNAVAIL;
                 }
               if (conv_tty >= 0 && !conv_drawn && now () >= conv_draw_by && !atomic_load (&data->prompt_done))
-                concurrent_redraw ();
+                concurrent_say (NULL);
 #else
               if (sd_bus_wait (bus, wait_time) < 0)
                 break;
@@ -746,11 +747,13 @@ do_verify (sd_bus      *bus,
         {
           if (str_equal (data->result, "verify-no-match"))
             {
-              /* Two failures in a row would read the same: say what is left. The last one's
-               * line is the caller's (PAM_MAXTRIES) */
+              /* Two failures in a row would read the same: say what is left. After the last one
+               * the concurrent prompt is the password's */
               unsigned left = data->max_tries - 1;
               char msg[96];
 
+              if (left == 0)
+                concurrent_finger_over ();
               if (left == 0 || data->max_tries == UINT_MAX)
                 snprintf (msg, sizeof (msg), "%s", _("Failed to match fingerprint"));
               else if (left == 1)
@@ -796,11 +799,13 @@ do_verify (sd_bus      *bus,
             }
           else if (str_equal (data->result, "verify-password-needed"))
             {
+              concurrent_finger_over ();
               send_err_msg (data->pamh, _("Your password is required to use your fingerprint"));
               return PAM_AUTHINFO_UNAVAIL;
             }
           else
             {
+              concurrent_finger_over ();
               send_err_msg (data->pamh, _("An unknown error occurred"));
               return PAM_AUTH_ERR;
             }
@@ -1000,23 +1005,24 @@ verify_thread (void *d)
 
   conv_quiet = true;
   conv_tty = data->tty_fd;
-  conv_armed = false;
+  conv_offer = false;
+  conv_over = false;
   conv_drawn = false;
+  conv_drawn_offer = false;
   conv_draw_by = now () + PROMPT_WAIT_USEC;
-  concurrent_note (NULL);
   data->thread_ret = do_verify (data->bus, data);
 
-  /* the finger done with while the prompt waits (its tries spent, or the device unusable: a restart's password
-   * first, an error): the prompt goes back to the password's, saying why when the tries ran out */
+  /* the finger done with while the prompt waits, with no message that said so (fprintd gone, the device lost, its
+   * error): one line says it and the prompt is the password's. Spent tries and a password needed said it already */
   if (data->thread_ret != PAM_SUCCESS && !atomic_load (&data->prompt_done))
     {
-      bool was_armed = conv_armed;
+      bool shown = conv_drawn && conv_drawn_offer;
 
-      conv_armed = false;
-      if (data->thread_ret == PAM_MAXTRIES)
-        concurrent_note (_("No more fingerprint tries"));
-      if (was_armed || !conv_drawn || data->thread_ret == PAM_MAXTRIES)
-        concurrent_redraw ();
+      concurrent_finger_over ();
+      if (shown)
+        concurrent_say (_("An unexpected error happened during fingerprint verification"));
+      else if (!conv_drawn)
+        concurrent_say (NULL);
     }
 
   /* a match ends the password prompt as Enter would: the application's own read returns, its terminal restored by
@@ -1030,6 +1036,43 @@ verify_thread (void *d)
     }
   return NULL;
 }
+
+#ifndef FPRINTD_PAM_USE_BASU
+/*
+ * concurrent: a terminal's prompt is offered the finger only while the session it serves is the one in front and
+ * unlocked, as macOS offers Touch ID only to the unlocked console session. Otherwise the touch meant for the lock
+ * screen, or for the session in front, would answer a prompt its owner does not see. The session is the caller's,
+ * else (an application started as a user service, outside it) that of the user asking (PAM_RUSER: sudo's, su's), else
+ * the caller's display session. With none, as for login before its session exists, the prompt counts as in front. A
+ * lock screen tells logind through LockedHint.
+ */
+static bool
+session_in_front (pam_handle_t *pamh, sd_bus *bus)
+{
+  pf_autofree char *session = NULL;
+  pf_autofree char *path = NULL;
+  const char *ruser = NULL;
+  struct passwd pw, *pwp = NULL;
+  char buf[1024];
+  uid_t uid = getuid ();
+  int active, locked = 0;
+
+  if (pam_get_item (pamh, PAM_RUSER, (const void **) (const void *) &ruser) == PAM_SUCCESS && ruser && *ruser &&
+      getpwnam_r (ruser, &pw, buf, sizeof (buf), &pwp) == 0 && pwp)
+    uid = pwp->pw_uid;
+  if (sd_pid_get_session (0, &session) < 0 && sd_uid_get_display (uid, &session) < 0)
+    return true;
+
+  active = sd_session_is_active (session);
+  if (sd_bus_path_encode ("/org/freedesktop/login1/session", session, &path) < 0 ||
+      sd_bus_get_property_trivial (bus, "org.freedesktop.login1", path, "org.freedesktop.login1.Session",
+                                   "LockedHint", NULL, 'b', &locked) < 0)
+    locked = 0;
+  if (debug)
+    pam_syslog (pamh, LOG_DEBUG, "Session %s: active %d, locked %d", session, active, locked);
+  return active != 0 && !locked;
+}
+#endif
 
 /*
  * The password prompt on the application's own thread and the fingerprint in a worker, whichever comes first:
@@ -1156,6 +1199,12 @@ do_auth (pam_handle_t *pamh, const char *username)
       pam_syslog (pamh, LOG_ERR, "Error with getting the bus: %d", errno);
       return PAM_AUTHINFO_UNAVAIL;
     }
+
+#if defined(__linux__) && !defined(FPRINTD_PAM_USE_BASU)
+  /* the password prompt alone, which the next module draws */
+  if (tty_fd >= 0 && !session_in_front (pamh, bus))
+    return PAM_IGNORE;
+#endif
 
   data->dev = open_device (pamh, bus, username, &data->has_multiple_devices);
   if (data->dev == NULL)
