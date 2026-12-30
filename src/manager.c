@@ -28,10 +28,6 @@
 
 #include "fprintd.h"
 
-#define LOGIND_BUS_NAME "org.freedesktop.login1"
-#define LOGIND_IFACE_NAME "org.freedesktop.login1.Manager"
-#define LOGIND_OBJ_PATH "/org/freedesktop/login1"
-
 static void fprint_manager_constructed (GObject *object);
 static gboolean fprint_manager_get_devices (FprintManager *manager,
                                             GPtrArray    **devices,

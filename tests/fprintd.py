@@ -641,9 +641,21 @@ class FPrintdVirtualDeviceBaseTest(FPrintdVirtualImageDeviceBaseTests):
         # EOF without a writer, BlockingIOError with a writer
         self.assertFalse(self.holds_inhibitor())
 
+        # The power key's lock has a fifo of its own; it is answered late once the delay file is there
+        self.power_key_path = os.path.join(self.tmpdir, 'logind_power_key_fifo')
+        os.mkfifo(self.power_key_path)
+        self.addCleanup(os.unlink, self.power_key_path)
+        self.power_key_fifo = os.open(self.power_key_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        self.addCleanup(os.close, self.power_key_fifo)
+
         self.logind, self.logind_obj = self.spawn_server_template('logind', { })
         self.logind_obj.AddMethod('org.freedesktop.login1.Manager', 'Inhibit', 'ssss', 'h',
-                                  'ret = os.open("%s", os.O_WRONLY)\n' % fifo_path +
+                                  'import time\n' +
+                                  'power_key = args[0] == "handle-power-key"\n' +
+                                  'if power_key and os.path.exists("%s.delay"):\n' % self.power_key_path +
+                                  '    time.sleep(3)\n' +
+                                  'ret = os.open("%s" if power_key else "%s", os.O_WRONLY)\n' % (
+                                      self.power_key_path, fifo_path) +
                                   'from gi.repository import GLib\n' +
                                   'GLib.idle_add(lambda fd: os.close(fd), ret)')
         self.addCleanup(self.stop_server, 'logind', 'logind_obj')
@@ -737,9 +749,9 @@ class FPrintdVirtualDeviceBaseTest(FPrintdVirtualImageDeviceBaseTests):
         if expected is not None:
             self.assertEqual(self._last_result, expected)
 
-    def holds_inhibitor(self):
+    def holds_inhibitor(self, fifo=None):
         try:
-            if os.read(self.logind_inhibit_fifo, 1) == b'':
+            if os.read(self.logind_inhibit_fifo if fifo is None else fifo, 1) == b'':
                 return False
         except BlockingIOError:
             return True
@@ -1270,6 +1282,16 @@ class FPrintdVirtualNoStorageDeviceTest(FPrintdVirtualNoStorageDeviceBaseTest):
             self.assertVerifyNoMatch(selected_finger=finger)
         self.device.VerifyStop()
 
+    def test_power_key_left_alone(self):
+        # Not the power button: see FPrintdPowerButtonTest
+        self.device.Claim('(s)', 'testuser')
+        self.addCleanup(self.device.Release)
+
+        self.device.EnrollStart('(s)', 'right-thumb')
+        time.sleep(1)
+        self.assertFalse(self.holds_inhibitor(self.power_key_fifo))
+        self.device.EnrollStop()
+
     def test_verify_any_finger_match_first_only(self):
         self.device.Claim('(s)', 'testuser')
         self.addCleanup(self.device.Release)
@@ -1287,6 +1309,123 @@ class FPrintdVirtualNoStorageDeviceTest(FPrintdVirtualNoStorageDeviceBaseTest):
         self.addCleanup(self.device.Release)
 
         FPrintdVirtualDeviceClaimedTest.test_verify_any_finger_no_match(self)
+
+
+class FPrintdPowerButtonTest(FPrintdVirtualNoStorageDeviceBaseTest):
+    # A reader in the power button: logind must not act on the key while a finger is asked for
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ['FP_VIRTUAL_DEVICE_POWER_BUTTON'] = '1'
+        cls.addClassCleanup(os.environ.pop, 'FP_VIRTUAL_DEVICE_POWER_BUTTON')
+        super().setUpClass()
+
+    def setUp(self):
+        super().setUp()
+        self.device.Claim('(s)', 'testuser')
+        self.addCleanup(self.try_release)
+
+    def holds_power_key(self):
+        return self.holds_inhibitor(self.power_key_fifo)
+
+    def wait_power_key(self, held, timeout):
+        deadline = time.time() + timeout
+        while self.holds_power_key() != held and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.holds_power_key(), held)
+
+    def test_enroll(self):
+        self.assertFalse(self.holds_power_key())
+        self.device.EnrollStart('(s)', 'right-thumb')
+        self.wait_power_key(True, timeout=1)
+
+        # All of it, the pauses between the stages too
+        time.sleep(2.5)
+        self.assertTrue(self.holds_power_key())
+
+        self.device.EnrollStop()
+        self.assertTrue(self.holds_power_key())
+        self.wait_power_key(False, timeout=3)
+        self.assertTrue(self.holds_inhibitor())
+
+    def test_verify(self):
+        self.enroll_image('whorl')
+        self.wait_power_key(False, timeout=3)
+
+        self.verify_start('any')
+        self.wait_power_key(True, timeout=1)
+        time.sleep(2.5)
+        self.assertTrue(self.holds_power_key())
+
+        # The match may come before the click, and the client need not stop the verify
+        self.send_image('whorl')
+        self.wait_for_result('verify-match')
+        self.assertTrue(self.holds_power_key())
+        self.wait_power_key(False, timeout=3)
+
+        self.device.VerifyStop()
+
+    def test_verify_again(self):
+        self.enroll_image('whorl')
+        self.verify_start('any')
+        self.wait_power_key(True, timeout=1)
+
+        # No gap between a failed match and the next try
+        self.daemon_log.check_line('Inhibited the power key', timeout=1)
+        for _ in range(3):
+            self.send_image('tented_arch')
+            self.wait_for_result('verify-no-match')
+            self.device.VerifyStop()
+            self.assertTrue(self.holds_power_key())
+            time.sleep(0.5)
+            self.assertTrue(self.holds_power_key())
+            self.verify_start('any')
+
+        time.sleep(2.5)
+        self.daemon_log.check_no_line('Released the power key')
+        self.assertTrue(self.holds_power_key())
+        self.device.VerifyStop()
+        self.wait_power_key(False, timeout=3)
+
+    def test_sleep_ends_it(self):
+        self.device.EnrollStart('(s)', 'right-thumb')
+        self.wait_power_key(True, timeout=1)
+
+        self.logind_obj.EmitSignal("", "PrepareForSleep", "b", [True])
+        self.wait_for_result(expected='enroll-unknown-error')
+        self.wait_released_delay_inhibitor(timeout=1)
+        self.wait_power_key(False, timeout=3)
+        self.logind_obj.EmitSignal("", "PrepareForSleep", "b", [False])
+
+    def test_client_gone(self):
+        self.device.Release()
+        bus, dev = self.get_secondary_bus_and_device(claim='testuser')
+        dev.EnrollStart('(s)', 'right-thumb')
+        self.wait_power_key(True, timeout=1)
+
+        bus.close_sync()
+        self.wait_power_key(False, timeout=3)
+
+    def test_daemon_killed(self):
+        self.device.EnrollStart('(s)', 'right-thumb')
+        self.wait_power_key(True, timeout=1)
+
+        self.kill_daemon = True
+        self.daemon.kill()
+        self.wait_power_key(False, timeout=1)
+        # nothing to release any more
+        self.device = None
+
+    def test_late_answer(self):
+        # logind answers once the wait is over: the lock must not stay
+        delay = self.power_key_path + '.delay'
+        open(delay, 'w').close()
+        self.addCleanup(os.unlink, delay)
+
+        self.device.EnrollStart('(s)', 'right-thumb')
+        self.device.EnrollStop()
+        self.daemon_log.check_line('Inhibited the power key', timeout=5)
+        self.wait_power_key(False, timeout=1)
 
 
 class FPrintdManagerTests(FPrintdVirtualDeviceBaseTest):

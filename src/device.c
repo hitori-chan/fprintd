@@ -22,18 +22,21 @@
 
 #include <glib/gi18n.h>
 #include <gio/gio.h>
+#include <gio/gunixfdlist.h>
 #include <polkit/polkit.h>
 #include <fprint.h>
 
 #include <sys/types.h>
 #include <pwd.h>
 #include <errno.h>
+#include <unistd.h>
 
 #include "fprintd-dbus.h"
 #include "fprintd.h"
 #include "storage.h"
 
 #define VERIFY_STOP_DEVICE_WAIT 1 /* Seconds to wait for the device to complete */
+#define POWER_KEY_LINGER 1 /* Seconds the power key stays inhibited after the finger's wait */
 
 static const char *FINGERS_NAMES[] = {
   [FP_FINGER_UNKNOWN]      = "unknown",
@@ -122,6 +125,12 @@ typedef struct
   FprintDeviceAction     current_action;
   GCancellable          *current_cancellable;
   GDBusMethodInvocation *current_cancel_invocation;
+
+  /* logind's inhibitor lock on the power key, for a reader in the power button */
+  gboolean power_key_wanted;
+  gboolean power_key_asked;
+  int      power_key_fd;
+  guint    power_key_linger_id;
 } FprintDevicePrivate;
 
 G_DEFINE_TYPE_WITH_CODE (FprintDevice, fprint_device,
@@ -224,6 +233,112 @@ auto_device_action_unset (FprintDeviceActionUnset *self)
 }
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (FprintDeviceActionUnset, auto_device_action_unset);
 
+/*
+ * A reader in the power button is pressed as easily as it is touched, and logind would put the machine to sleep. So its
+ * handle-power-key lock is held while a verify or an enrolment waits for a finger, and POWER_KEY_LINGER longer: the
+ * finger may match before the button clicks, and a client that starts again after a failed match leaves a gap. The key
+ * still reaches the desktop, which wakes the screen by it. The lock ends with the pipe: logind drops it when fprintd
+ * exits or crashes.
+ */
+static void
+power_key_release (FprintDevicePrivate *priv)
+{
+  priv->power_key_wanted = FALSE;
+  g_clear_handle_id (&priv->power_key_linger_id, g_source_remove);
+  if (priv->power_key_fd < 0)
+    return;
+
+  close (priv->power_key_fd);
+  priv->power_key_fd = -1;
+  g_debug ("Released the power key.");
+}
+
+static void
+power_key_inhibit_cb (GObject      *source_object,
+                      GAsyncResult *res,
+                      gpointer      user_data)
+{
+  g_autoptr(FprintDevice) rdev = user_data;
+  g_autoptr(GVariant) data = NULL;
+  g_autoptr(GUnixFDList) fd_list = NULL;
+  g_autoptr(GError) error = NULL;
+  FprintDevicePrivate *priv = fprint_device_get_instance_private (rdev);
+  gint fd_offset;
+
+  priv->power_key_asked = FALSE;
+
+  data = g_dbus_connection_call_with_unix_fd_list_finish (G_DBUS_CONNECTION (source_object), &fd_list, res, &error);
+  if (data)
+    {
+      g_variant_get (data, "(h)", &fd_offset);
+      priv->power_key_fd = g_unix_fd_list_get (fd_list, fd_offset, &error);
+    }
+
+  if (error)
+    g_warning ("Failed to inhibit the power key: %s", error->message);
+  else
+    g_debug ("Inhibited the power key.");
+
+  /* the wait was over before logind answered */
+  if (!priv->power_key_wanted)
+    power_key_release (priv);
+}
+
+static void
+power_key_hold (FprintDevice *rdev)
+{
+  FprintDevicePrivate *priv = fprint_device_get_instance_private (rdev);
+  GDBusConnection *connection = g_dbus_interface_skeleton_get_connection (G_DBUS_INTERFACE_SKELETON (rdev));
+
+  if (!fp_device_has_feature (priv->dev, FP_DEVICE_FEATURE_POWER_BUTTON))
+    return;
+
+  priv->power_key_wanted = TRUE;
+  g_clear_handle_id (&priv->power_key_linger_id, g_source_remove);
+  if (priv->power_key_fd >= 0 || priv->power_key_asked)
+    return;
+
+  priv->power_key_asked = TRUE;
+  g_dbus_connection_call_with_unix_fd_list (connection,
+                                            LOGIND_BUS_NAME,
+                                            LOGIND_OBJ_PATH,
+                                            LOGIND_IFACE_NAME,
+                                            "Inhibit",
+                                            g_variant_new ("(ssss)",
+                                                           "handle-power-key",
+                                                           FPRINT_SERVICE_NAME,
+                                                           "The fingerprint reader in the power button waits for a finger",
+                                                           "block"),
+                                            G_VARIANT_TYPE ("(h)"),
+                                            G_DBUS_CALL_FLAGS_NONE,
+                                            -1,
+                                            NULL,
+                                            NULL,
+                                            power_key_inhibit_cb,
+                                            g_object_ref (rdev));
+}
+
+static gboolean
+power_key_linger_cb (gpointer user_data)
+{
+  FprintDevicePrivate *priv = user_data;
+
+  priv->power_key_linger_id = 0;
+  power_key_release (priv);
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+power_key_unhold (FprintDevicePrivate *priv)
+{
+  if (!priv->power_key_wanted)
+    return;
+
+  g_clear_handle_id (&priv->power_key_linger_id, g_source_remove);
+  priv->power_key_linger_id = g_timeout_add_seconds (POWER_KEY_LINGER, power_key_linger_cb, priv);
+}
+
 static void
 fprint_device_dispose (GObject *object)
 {
@@ -242,6 +357,7 @@ fprint_device_finalize (GObject *object)
   FprintDevicePrivate *priv = fprint_device_get_instance_private (self);
 
   g_clear_handle_id (&priv->verify_stop_wait_timeout_id, g_source_remove);
+  power_key_release (priv);
   g_hash_table_destroy (priv->clients);
   session_data_set_new (priv, NULL, NULL);
   g_clear_object (&priv->auth);
@@ -438,6 +554,7 @@ fprint_device_init (FprintDevice *device)
   FprintDevicePrivate *priv = fprint_device_get_instance_private (device);
 
   priv->id = ++last_id;
+  priv->power_key_fd = -1;
 
   /* Setup PolicyKit */
   priv->auth = polkit_authority_get_sync (NULL, NULL);
@@ -1622,6 +1739,7 @@ stoppable_action_completed (FprintDevice *rdev)
     }
 
   g_clear_object (&priv->current_cancellable);
+  power_key_unhold (priv);
 }
 
 static void
@@ -1817,6 +1935,7 @@ fprint_device_verify_start (FprintDBusDevice      *dbus_dev,
       finger == FP_FINGER_UNKNOWN)
     {
       priv->current_action = ACTION_IDENTIFY;
+      power_key_hold (rdev);
 
       g_debug ("start identification device %d", priv->id);
       priv->current_cancellable = g_cancellable_new ();
@@ -1855,6 +1974,7 @@ fprint_device_verify_start (FprintDBusDevice      *dbus_dev,
 
       priv->current_action = ACTION_VERIFY;
       priv->current_cancellable = g_cancellable_new ();
+      power_key_hold (rdev);
       priv->verify_data = g_object_ref (print);
       fp_device_verify (priv->dev, print, priv->current_cancellable,
                         match_cb, rdev, NULL,
@@ -2346,6 +2466,7 @@ fprint_device_enroll_start (FprintDBusDevice      *dbus_dev,
   priv->current_cancellable = g_cancellable_new ();
   priv->enroll_data = finger;
   priv->current_action = ACTION_ENROLL;
+  power_key_hold (rdev);
 
   if (fp_device_has_feature (priv->dev, FP_DEVICE_FEATURE_STORAGE_CLEAR) &&
       !fp_device_has_feature (priv->dev, FP_DEVICE_FEATURE_STORAGE_LIST) &&

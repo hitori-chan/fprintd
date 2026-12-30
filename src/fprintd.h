@@ -30,6 +30,10 @@
 #define FPRINT_SERVICE_NAME "net.reactivated.Fprint"
 #define FPRINT_SERVICE_PATH "/net/reactivated/Fprint"
 
+#define LOGIND_BUS_NAME "org.freedesktop.login1"
+#define LOGIND_IFACE_NAME "org.freedesktop.login1.Manager"
+#define LOGIND_OBJ_PATH "/org/freedesktop/login1"
+
 /* Errors */
 GQuark fprint_error_quark (void);
 
